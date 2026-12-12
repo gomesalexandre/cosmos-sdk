@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	db "github.com/cosmos/cosmos-db"
@@ -207,6 +208,92 @@ func TestCollectionPagination(t *testing.T) {
 			require.Equal(t, tc.expResp, gotResponse)
 		})
 	}
+}
+
+// Keys where one is a prefix of another. Reverse key pagination must not
+// return the longer key again when the resume key is the shorter one.
+func TestCollectionReverseKeyPaginationExtendingKeys(t *testing.T) {
+	sk, ctx := deps()
+	sb := collections.NewSchemaBuilder(sk)
+	m := collections.NewMap(sb, collections.NewPrefix(0), "_", collections.StringKey, collections.StringValue)
+
+	for _, key := range []string{"a", "a1", "b", "b2", "c", "c3", "d", "d4"} {
+		require.NoError(t, m.Set(ctx, key, key))
+	}
+
+	cases := []struct {
+		name   string
+		filter func(key, value string) (bool, error)
+		want   []string
+	}{
+		{
+			name: "all",
+			want: []string{"d4", "d", "c3", "c", "b2", "b", "a1", "a"},
+		},
+		{
+			name: "reject shorter keys",
+			filter: func(key, value string) (bool, error) {
+				return len(key) > 1, nil
+			},
+			want: []string{"d4", "c3", "b2", "a1"},
+		},
+	}
+
+	for _, countTotal := range []bool{false, true} {
+		for pageSize := uint64(1); pageSize <= 8; pageSize++ {
+			for _, tc := range cases {
+				t.Run(fmt.Sprintf("%s/pageSize=%d/countTotal=%t", tc.name, pageSize, countTotal), func(t *testing.T) {
+					got := collectReverseStringPages(t, ctx, m, pageSize, countTotal, tc.filter)
+					require.Equal(t, tc.want, got)
+				})
+			}
+		}
+	}
+}
+
+func collectReverseStringPages(
+	t *testing.T,
+	ctx context.Context,
+	m collections.Map[string, string],
+	pageSize uint64,
+	countTotal bool,
+	filter func(key, value string) (bool, error),
+) []string {
+	t.Helper()
+
+	// A stuck next_key must fail the test instead of hanging.
+	const maxPages = 16
+
+	var (
+		got []string
+		key []byte
+	)
+	for page := 0; page < maxPages; page++ {
+		results, resp, err := CollectionFilteredPaginate(
+			ctx,
+			m,
+			&PageRequest{
+				Key:        key,
+				Limit:      pageSize,
+				CountTotal: countTotal,
+				Reverse:    true,
+			},
+			filter,
+			func(key, value string) (string, error) {
+				return key, nil
+			},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		got = append(got, results...)
+		if len(resp.NextKey) == 0 {
+			return got
+		}
+		key = resp.NextKey
+	}
+
+	t.Fatalf("reverse pagination did not finish within %d pages, got %v", maxPages, got)
+	return nil
 }
 
 type testStore struct {
