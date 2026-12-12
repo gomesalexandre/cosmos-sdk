@@ -251,6 +251,73 @@ func TestCollectionReverseKeyPaginationExtendingKeys(t *testing.T) {
 	}
 }
 
+// Addresses where one is a byte prefix of another, each holding denoms that
+// extend one another. Reverse pagination under one address must return only
+// that address's denoms, once each.
+func TestCollectionReverseKeyPaginationPairPrefix(t *testing.T) {
+	sk, ctx := deps()
+	sb := collections.NewSchemaBuilder(sk)
+	m := collections.NewMap(
+		sb,
+		collections.NewPrefix(0),
+		"_",
+		collections.PairKeyCodec(collections.BytesKey, collections.StringKey),
+		collections.StringValue,
+	)
+
+	addrs := [][]byte{{0x01}, {0x01, 0x02}, {0x02}}
+	denoms := []string{"atom", "btc", "btc9", "btc99", "eth", "ethx"}
+	for _, addr := range addrs {
+		for _, denom := range denoms {
+			require.NoError(t, m.Set(ctx, collections.Join(addr, denom), denom))
+		}
+	}
+
+	want := []string{"ethx", "eth", "btc99", "btc9", "btc", "atom"}
+	for _, addr := range addrs {
+		for pageSize := uint64(1); pageSize <= 7; pageSize++ {
+			t.Run(fmt.Sprintf("0x%x/pageSize=%d", addr, pageSize), func(t *testing.T) {
+				got := collectReversePairDenomPages(t, ctx, m, addr, pageSize)
+				require.Equal(t, want, got)
+			})
+		}
+	}
+}
+
+// A resume key that is not stored. Reverse pagination must return only the
+// smaller keys, in reverse order, and not keys that extend the resume key.
+func TestCollectionReverseKeyPaginationMissingResumeKey(t *testing.T) {
+	sk, ctx := deps()
+	sb := collections.NewSchemaBuilder(sk)
+	m := collections.NewMap(sb, collections.NewPrefix(0), "_", collections.StringKey, collections.StringValue)
+
+	// Same shape as the extending-keys set, with "c" itself absent.
+	for _, key := range []string{"a", "a1", "b", "b2", "c3", "d", "d4"} {
+		require.NoError(t, m.Set(ctx, key, key))
+	}
+
+	resume, err := encodeCollKey[string, string](m, "c")
+	require.NoError(t, err)
+
+	got, resp, err := CollectionFilteredPaginate(
+		ctx,
+		m,
+		&PageRequest{
+			Key:     resume,
+			Limit:   10,
+			Reverse: true,
+		},
+		nil,
+		func(key, value string) (string, error) {
+			return key, nil
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, []string{"b2", "b", "a1", "a"}, got)
+	require.Empty(t, resp.NextKey)
+}
+
 func collectReverseStringPages(
 	t *testing.T,
 	ctx context.Context,
@@ -282,6 +349,51 @@ func collectReverseStringPages(
 			func(key, value string) (string, error) {
 				return key, nil
 			},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		got = append(got, results...)
+		if len(resp.NextKey) == 0 {
+			return got
+		}
+		key = resp.NextKey
+	}
+
+	t.Fatalf("reverse pagination did not finish within %d pages, got %v", maxPages, got)
+	return nil
+}
+
+func collectReversePairDenomPages(
+	t *testing.T,
+	ctx context.Context,
+	m collections.Map[collections.Pair[[]byte, string], string],
+	addr []byte,
+	pageSize uint64,
+) []string {
+	t.Helper()
+
+	// A stuck next_key must fail the test instead of hanging.
+	const maxPages = 16
+
+	var (
+		got []string
+		key []byte
+	)
+	for page := 0; page < maxPages; page++ {
+		results, resp, err := CollectionFilteredPaginate(
+			ctx,
+			m,
+			&PageRequest{
+				Key:     key,
+				Limit:   pageSize,
+				Reverse: true,
+			},
+			nil,
+			func(pair collections.Pair[[]byte, string], _ string) (string, error) {
+				require.Equal(t, addr, pair.K1())
+				return pair.K2(), nil
+			},
+			WithCollectionPaginationPairPrefix[[]byte, string](addr),
 		)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
